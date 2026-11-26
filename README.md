@@ -23,6 +23,20 @@ get_financials("1120")                # Al Rajhi: P/E, earnings, balance sheet
 get_earnings("AAPL")                  # next earnings date, analyst estimates
 ```
 
+## Use it as a Claude tool (MCP)
+
+`mcp_server.py` exposes four tools to Claude: `get_quote`, `get_history`, `get_financials`, `get_earnings`.
+No dependencies beyond Python 3.9+.
+
+- **Claude Code, in this repo:** `.mcp.json` registers it automatically. Approve the `marketdata` server once when Claude Code asks (or via `/mcp`).
+- **Claude Code, from anywhere:** `claude mcp add --scope user marketdata -- python3 /absolute/path/to/fin/mcp_server.py`
+- **Claude Desktop:** add to `claude_desktop_config.json`:
+  ```json
+  {"mcpServers": {"marketdata": {"command": "python3", "args": ["/absolute/path/to/fin/mcp_server.py"]}}}
+  ```
+
+Then ask in plain language, e.g. "What's Aramco's P/E and next earnings date?"
+
 ## Symbols
 
 | Market | Format | Examples |
