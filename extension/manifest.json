@@ -1,0 +1,30 @@
+{
+  "manifest_version": "0.3",
+  "name": "marketdata",
+  "display_name": "Market Data (US & Saudi)",
+  "version": "1.0.0",
+  "description": "Quotes, price history, P/E and fundamentals, earnings dates and analyst estimates for US and Saudi (Tadawul) stocks.",
+  "long_description": "Reads Yahoo Finance's public endpoints directly (no API key). Saudi stocks use 4-digit Tadawul codes such as 2222 (Aramco) or 1120 (Al Rajhi); TASI is the Tadawul All Share Index. Data is unofficial and may be delayed, so verify against the exchange before trading.",
+  "author": { "name": "nawafhez" },
+  "repository": { "type": "git", "url": "https://github.com/nawafhez/fin" },
+  "license": "MIT",
+  "keywords": ["stocks", "finance", "tadawul", "saudi", "market data", "earnings"],
+  "server": {
+    "type": "node",
+    "entry_point": "server/index.js",
+    "mcp_config": {
+      "command": "node",
+      "args": ["${__dirname}/server/index.js"]
+    }
+  },
+  "tools": [
+    { "name": "get_quote", "description": "Latest price, change, day range and volume for US or Saudi stocks and indices." },
+    { "name": "get_history", "description": "OHLCV price history." },
+    { "name": "get_financials", "description": "P/E, valuation ratios, quarterly and annual earnings, balance sheet." },
+    { "name": "get_earnings", "description": "Next earnings date, analyst estimates, EPS surprises, price targets." }
+  ],
+  "compatibility": {
+    "platforms": ["darwin", "win32", "linux"],
+    "runtimes": { "node": ">=18.0.0" }
+  }
+}

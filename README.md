@@ -30,7 +30,8 @@ No dependencies beyond Python 3.9+.
 
 - **Claude Code, in this repo:** `.mcp.json` registers it automatically. Approve the `marketdata` server once when Claude Code asks (or via `/mcp`).
 - **Claude Code, from anywhere:** `claude mcp add --scope user marketdata -- python3 /absolute/path/to/fin/mcp_server.py`
-- **Claude Desktop:** add to `claude_desktop_config.json`:
+- **Claude Desktop (regular chat), easiest:** double-click `marketdata.mcpb` (or Settings → Extensions → Install Extension) and click Install. It runs on the Node.js built into Claude Desktop, so nothing else needs installing. Rebuild it after code changes with `npx @anthropic-ai/mcpb pack extension marketdata.mcpb`. `extension/server/index.js` is a Node.js port of `marketdata.py` + `mcp_server.py`: keep the two in sync.
+- **Claude Desktop, manual (needs Python):** add to `claude_desktop_config.json`:
   ```json
   {"mcpServers": {"marketdata": {"command": "python3", "args": ["/absolute/path/to/fin/mcp_server.py"]}}}
   ```
