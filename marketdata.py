@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import http.cookiejar
 import json
 import re
 import sys
@@ -285,6 +286,193 @@ def _print_financials(f: dict) -> None:
           f"  debt/equity {_fmt(d['debt_to_equity'])}")
 
 
+# ---------------------------------------------------------------- earnings & estimates
+# quoteSummary needs a Yahoo cookie (from fc.yahoo.com) plus a matching "crumb".
+# Network must allow fc.yahoo.com in addition to the query hosts.
+_session: dict = {}
+
+
+def _crumb_session(refresh: bool = False):
+    if refresh or "opener" not in _session:
+        jar = http.cookiejar.CookieJar()
+        opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+        opener.addheaders = [("User-Agent", UA)]
+        try:
+            opener.open("https://fc.yahoo.com/", timeout=15)
+        except urllib.error.HTTPError:
+            pass  # 404 is normal; the cookie is still set
+        except urllib.error.URLError as e:
+            raise MarketDataError(f"cannot reach fc.yahoo.com for cookie: {e}") from None
+        try:
+            with opener.open("https://query1.finance.yahoo.com/v1/test/getcrumb", timeout=15) as r:
+                crumb = r.read().decode().strip()
+        except urllib.error.HTTPError as e:
+            raise MarketDataError(f"could not get Yahoo crumb (HTTP {e.code})") from None
+        if not crumb or "<" in crumb or " " in crumb:
+            raise MarketDataError("could not get Yahoo crumb")
+        _session.update(opener=opener, crumb=crumb)
+    return _session["opener"], _session["crumb"]
+
+
+def _quote_summary(symbol: str, modules: list[str]) -> dict:
+    sym = urllib.parse.quote(normalize_symbol(symbol), safe="")
+    for attempt in range(3):
+        opener, crumb = _crumb_session(refresh=attempt > 0)
+        q = urllib.parse.urlencode({"modules": ",".join(modules), "crumb": crumb})
+        url = f"https://{HOSTS[attempt % 2]}/v10/finance/quoteSummary/{sym}?{q}"
+        try:
+            with opener.open(url, timeout=20) as r:
+                data = json.load(r)
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                raise MarketDataError(f"{symbol}: not found") from None
+            if e.code in (401, 429) and attempt < 2:
+                time.sleep(1 + attempt)
+                continue
+            raise MarketDataError(f"{symbol}: HTTP {e.code} (quoteSummary)") from None
+        res = (data.get("quoteSummary") or {}).get("result")
+        if not res:
+            err = (data.get("quoteSummary") or {}).get("error") or {}
+            raise MarketDataError(f"{symbol}: {err.get('description', 'no data')}")
+        return res[0]
+    raise MarketDataError(f"{symbol}: quoteSummary failed")
+
+
+def _raw(x):
+    """Unwrap Yahoo's {raw, fmt} values recursively; {} becomes None."""
+    if isinstance(x, dict):
+        if "raw" in x:
+            return x["raw"]
+        if not x:
+            return None
+        return {k: _raw(v) for k, v in x.items() if k != "maxAge"}
+    if isinstance(x, list):
+        return [_raw(v) for v in x]
+    return x
+
+
+def _date(epoch_or_str):
+    if isinstance(epoch_or_str, (int, float)):
+        return datetime.fromtimestamp(epoch_or_str, timezone.utc).date().isoformat()
+    return epoch_or_str
+
+
+def _nz(v):
+    return None if v in (0, None) else v
+
+
+_PERIOD_LABEL = {"0q": "current quarter", "+1q": "next quarter", "0y": "current fiscal year",
+                 "+1y": "next fiscal year"}
+
+
+def get_earnings(symbol: str) -> dict:
+    """Next earnings date, analyst EPS/revenue estimates, past surprises, price targets."""
+    r = _quote_summary(symbol, ["price", "calendarEvents", "earningsTrend", "earningsHistory",
+                                "financialData", "recommendationTrend"])
+    price = _raw(r.get("price") or {}) or {}
+    cal = (_raw(r.get("calendarEvents") or {}) or {}).get("earnings") or {}
+    dates = [_date(d) for d in (cal.get("earningsDate") or [])]
+    today = datetime.now(timezone.utc).date().isoformat()
+    next_date = dates[0] if dates else None
+
+    estimates = []
+    for t in ((r.get("earningsTrend") or {}).get("trend") or []):
+        t = _raw(t)
+        if t.get("period") not in _PERIOD_LABEL:
+            continue
+        ee, re_ = t.get("earningsEstimate") or {}, t.get("revenueEstimate") or {}
+        tr, rv = t.get("epsTrend") or {}, t.get("epsRevisions") or {}
+        estimates.append({
+            "period": _PERIOD_LABEL[t["period"]], "period_end": t.get("endDate"),
+            "eps_avg": ee.get("avg"), "eps_low": ee.get("low"), "eps_high": ee.get("high"),
+            "eps_year_ago": ee.get("yearAgoEps"), "eps_analysts": _nz(ee.get("numberOfAnalysts")),
+            "revenue_avg": _nz(re_.get("avg")), "revenue_low": _nz(re_.get("low")),
+            "revenue_high": _nz(re_.get("high")), "revenue_analysts": _nz(re_.get("numberOfAnalysts")),
+            "growth": t.get("growth"),
+            "eps_trend": {k: tr.get(k) for k in ("current", "7daysAgo", "30daysAgo", "60daysAgo", "90daysAgo")},
+            "revisions_30d": {"up": rv.get("upLast30days"), "down": rv.get("downLast30days")},
+        })
+
+    history = []
+    for h in ((r.get("earningsHistory") or {}).get("history") or []):
+        h = _raw(h)
+        history.append({"quarter_end": _date(h.get("quarter")), "eps_actual": h.get("epsActual"),
+                        "eps_estimate": h.get("epsEstimate"),
+                        "surprise_pct": round(h["surprisePercent"] * 100, 2)
+                        if h.get("surprisePercent") is not None else None})
+
+    fd = _raw(r.get("financialData") or {}) or {}
+    rec = ((_raw(r.get("recommendationTrend") or {}) or {}).get("trend") or [{}])[0] or {}
+    cur = fd.get("currentPrice") or price.get("regularMarketPrice")
+    tgt = fd.get("targetMeanPrice")
+    return {
+        "symbol": price.get("symbol") or normalize_symbol(symbol),
+        "name": price.get("longName") or price.get("shortName"),
+        "currency": price.get("currency"), "price": cur,
+        "next_earnings": {
+            "date": next_date, "date_range": dates if len(dates) > 1 else None,
+            "is_estimate": cal.get("isEarningsDateEstimate"),
+            "already_passed": bool(next_date and next_date < today),
+            "eps_avg": cal.get("earningsAverage"), "eps_low": cal.get("earningsLow"),
+            "eps_high": cal.get("earningsHigh"),
+            "revenue_avg": _nz(cal.get("revenueAverage")),
+        },
+        "estimates": estimates,
+        "history": history,
+        "analysts": {
+            "recommendation": fd.get("recommendationKey"),
+            "recommendation_mean": fd.get("recommendationMean"),  # 1 = strong buy … 5 = strong sell
+            "count": fd.get("numberOfAnalystOpinions"),
+            "votes": {k: rec.get(k) for k in ("strongBuy", "buy", "hold", "sell", "strongSell")},
+            "target_mean": tgt, "target_high": fd.get("targetHighPrice"),
+            "target_low": fd.get("targetLowPrice"),
+            "upside_pct": round((tgt / cur - 1) * 100, 2) if (tgt and cur) else None,
+        },
+    }
+
+
+def _print_earnings(e: dict) -> None:
+    print(f"{e['symbol']}  {e['name']}  price {_fmt(e['price'])} {e['currency']}")
+    n = e["next_earnings"]
+    flag = ""
+    if n["already_passed"]:
+        flag = "  (already passed; Yahoo has not published the next date yet)"
+    elif n["is_estimate"]:
+        flag = "  (estimated date)"
+    rng = f" to {n['date_range'][-1]}" if n["date_range"] else ""
+    print(f"\nNext earnings: {n['date'] or '-'}{rng}{flag}")
+    if not n["already_passed"] and n["eps_avg"] is not None:
+        print(f"  EPS est {_fmt(n['eps_avg'])} (range {_fmt(n['eps_low'])} to {_fmt(n['eps_high'])})"
+              f"  revenue est {_big(n['revenue_avg'])}")
+
+    print("\nEstimates             end         EPS avg   low      high     #   yr-ago   revenue    #   growth")
+    for x in e["estimates"]:
+        g = f"{x['growth'] * 100:+.1f}%" if x["growth"] is not None else "-"
+        print(f"  {x['period']:20s}{x['period_end'] or '-':12s}{_fmt(x['eps_avg']):>8} {_fmt(x['eps_low']):>8}"
+              f" {_fmt(x['eps_high']):>8} {x['eps_analysts'] or '-':>3} {_fmt(x['eps_year_ago']):>8}"
+              f" {_big(x['revenue_avg']):>9} {x['revenue_analysts'] or '-':>3} {g:>8}")
+    print("\nEPS estimate trend (current / 30d ago / 90d ago, revisions up/down last 30d)")
+    for x in e["estimates"]:
+        t, r = x["eps_trend"], x["revisions_30d"]
+        print(f"  {x['period']:20s}{_fmt(t['current']):>8} {_fmt(t['30daysAgo']):>8} {_fmt(t['90daysAgo']):>8}"
+              f"   up {r['up'] if r['up'] is not None else '-'} / down {r['down'] if r['down'] is not None else '-'}")
+
+    print("\nPast quarters         actual   estimate  surprise")
+    for h in e["history"]:
+        s = f"{h['surprise_pct']:+.2f}%" if h["surprise_pct"] is not None else "-"
+        print(f"  {h['quarter_end'] or '-':20s}{_fmt(h['eps_actual']):>7} {_fmt(h['eps_estimate']):>10} {s:>9}")
+
+    a = e["analysts"]
+    v = a["votes"]
+    up = f" ({a['upside_pct']:+.1f}% vs price)" if a["upside_pct"] is not None else ""
+    print(f"\nAnalysts ({a['count'] or '-'}): {a['recommendation'] or '-'}  mean {_fmt(a['recommendation_mean'])}"
+          f" (1 = strong buy, 5 = strong sell)")
+    print(f"  votes: strong buy {v['strongBuy']}, buy {v['buy']}, hold {v['hold']}, sell {v['sell']},"
+          f" strong sell {v['strongSell']}")
+    print(f"  price target: mean {_fmt(a['target_mean'])}{up}, low {_fmt(a['target_low'])},"
+          f" high {_fmt(a['target_high'])}")
+
+
 def _fmt(v, nd=2):
     if v is None:
         return "-"
@@ -319,6 +507,9 @@ def main(argv=None) -> int:
     pf = sub.add_parser("financials", help="P/E and valuation ratios, earnings, balance sheet")
     pf.add_argument("symbol")
     pf.add_argument("--json", action="store_true")
+    pe = sub.add_parser("earnings", help="next earnings date, analyst estimates, surprises, targets")
+    pe.add_argument("symbol")
+    pe.add_argument("--json", action="store_true")
     ph = sub.add_parser("history", help="OHLCV history")
     ph.add_argument("symbol")
     ph.add_argument("--range", default="1mo", choices=VALID_RANGES)
@@ -339,6 +530,18 @@ def main(argv=None) -> int:
         else:
             _print_quotes(out)
         return 1 if failed else 0
+
+    if a.cmd == "earnings":
+        try:
+            e = get_earnings(a.symbol)
+        except MarketDataError as err:
+            print(f"error: {err}", file=sys.stderr)
+            return 1
+        if a.json:
+            print(json.dumps(e, indent=2, ensure_ascii=False))
+        else:
+            _print_earnings(e)
+        return 0
 
     if a.cmd == "financials":
         try:

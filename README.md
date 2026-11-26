@@ -12,6 +12,7 @@ python3 marketdata.py history 1120 --range 6mo                  # daily OHLCV
 python3 marketdata.py history AAPL --range 5d --interval 15m --format csv > aapl.csv
 python3 marketdata.py financials 2222                           # P/E, ratios, earnings
 python3 marketdata.py financials AAPL --json
+python3 marketdata.py earnings 1120                             # next date, estimates, surprises, targets
 ```
 
 ```python
@@ -19,6 +20,7 @@ from marketdata import get_quote, get_history
 get_quote("2222")                     # Saudi Aramco
 get_history("TASI", "1y", "1wk")      # Tadawul All Share Index, weekly
 get_financials("1120")                # Al Rajhi: P/E, earnings, balance sheet
+get_earnings("AAPL")                  # next earnings date, analyst estimates
 ```
 
 ## Symbols
@@ -41,10 +43,23 @@ Ranges: `1d 5d 1mo 3mo 6mo 1y 2y 5y 10y ytd max`. Intervals: `1m … 60m, 1h, 1d
 
 Every figure shows its as-of date, because Yahoo updates fields at different times. Some can be stale:
 for example, Al Rajhi's forward P/E is from 2024, and some quarters are missing EPS. Banks have no gross or operating income.
-Not available without Yahoo's login cookie: next earnings date, analyst estimates, earnings surprises.
+
+## Earnings & estimates
+
+`earnings` shows:
+- **Next earnings date** with Yahoo's consensus EPS and revenue for it. If the date has already passed, the tool says so: Yahoo hasn't published the next date yet.
+- **Analyst estimates** for the current and next quarter and fiscal year: EPS avg/low/high, analyst count, year-ago EPS, revenue, growth.
+- **Estimate trend** (now vs 30 and 90 days ago) and up/down revisions in the last 30 days.
+- **Last 4 quarters:** actual vs estimated EPS and surprise %.
+- **Analyst view:** recommendation, vote counts, price target (mean/low/high) and upside vs the current price.
+
+Notes:
+- It needs a Yahoo cookie, so the network must also allow `fc.yahoo.com`.
+- Saudi stocks often have only 1–3 analysts on quarterly estimates.
+- The "actual" EPS here can differ from the reported EPS in `financials` (e.g. Aramco Q3 2026: 0.49 vs 0.57), probably because it's an adjusted figure.
 
 ## Caveats
 
 - Unofficial API: Yahoo can change or rate-limit it (HTTP 429) without notice. Quotes may be delayed.
 - Not for trading decisions without verifying against an official source (Saudi Exchange / your broker).
-- Network must allow `query1.finance.yahoo.com` and `query2.finance.yahoo.com`.
+- Network must allow `query1.finance.yahoo.com` and `query2.finance.yahoo.com` (plus `fc.yahoo.com` for `earnings`).
