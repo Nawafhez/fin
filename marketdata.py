@@ -147,6 +147,144 @@ def get_history(symbol: str, range_: str = "1mo", interval: str = "1d") -> list[
     return rows
 
 
+# ---------------------------------------------------------------- financials
+# Yahoo's fundamentals-timeseries endpoint works without the login cookie/crumb
+# that quoteSummary requires. Each field comes with its own as-of date.
+_RATIOS = ("PeRatio", "ForwardPeRatio", "PbRatio", "PsRatio", "PegRatio",
+           "EnterprisesValueEBITDARatio", "MarketCap")
+_TTM = ("DilutedEPS", "TotalRevenue", "NetIncome")
+_QUARTERLY = ("TotalRevenue", "NetIncome", "DilutedEPS")
+_ANNUAL = ("TotalRevenue", "GrossProfit", "OperatingIncome", "NetIncome", "DilutedEPS",
+           "FreeCashFlow", "TotalDebt", "StockholdersEquity", "CashAndCashEquivalents")
+
+
+def _fetch_timeseries(symbol: str, types: list[str], years: int = 6, retries: int = 3) -> dict:
+    sym = urllib.parse.quote(normalize_symbol(symbol), safe="")
+    now = int(time.time())
+    params = urllib.parse.urlencode({"type": ",".join(types), "period1": now - years * 366 * 86400,
+                                     "period2": now + 86400})
+    last_err: Exception | None = None
+    for attempt in range(retries):
+        url = f"https://{HOSTS[attempt % len(HOSTS)]}/ws/fundamentals-timeseries/v1/finance/timeseries/{sym}?{params}"
+        req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=20) as r:
+                data = json.load(r)
+        except urllib.error.HTTPError as e:
+            last_err = MarketDataError(f"{symbol}: HTTP {e.code} (fundamentals)")
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as e:
+            last_err = MarketDataError(f"{symbol}: {e}")
+        else:
+            out = {}
+            for r in (data.get("timeseries") or {}).get("result") or []:
+                t = r["meta"]["type"][0]
+                pts = [{"date": x["asOfDate"], "value": x["reportedValue"]["raw"],
+                        "currency": x.get("currencyCode")}
+                       for x in (r.get(t) or []) if x and x.get("reportedValue")]
+                out[t] = sorted(pts, key=lambda p: p["date"])
+            return out
+        time.sleep(0.5 * (2 ** attempt))
+    raise last_err or MarketDataError(f"{symbol}: request failed")
+
+
+def _last(series: list[dict] | None) -> dict | None:
+    return series[-1] if series else None
+
+
+def _ratio(a, b):
+    return round(a / b, 4) if (a is not None and b) else None
+
+
+def get_financials(symbol: str) -> dict:
+    """Valuation ratios, TTM figures, quarterly and annual earnings, balance-sheet items.
+
+    Every value carries its as-of date: Yahoo updates fields at different times,
+    so some can lag (e.g. EPS a quarter behind revenue). pe_live uses the current
+    price over the latest reported TTM diluted EPS.
+    """
+    types = ([f"trailing{t}" for t in _RATIOS + _TTM] + [f"quarterly{t}" for t in _QUARTERLY]
+             + [f"annual{t}" for t in _ANNUAL])
+    ts = _fetch_timeseries(symbol, types)
+    if not any(ts.values()):
+        raise MarketDataError(f"{symbol}: no fundamentals available")
+    quote = get_quote(symbol)
+
+    valuation = {t: _last(ts.get(f"trailing{t}")) for t in _RATIOS}
+    ttm = {t: _last(ts.get(f"trailing{t}")) for t in _TTM}
+    # Annual EPS at fiscal year-end is also a 12-month figure; use whichever is newer.
+    cands = [x for x in (ttm["DilutedEPS"], _last(ts.get("annualDilutedEPS"))) if x]
+    if cands:
+        ttm["DilutedEPS"] = max(cands, key=lambda x: x["date"])
+    eps = (ttm["DilutedEPS"] or {}).get("value")
+    pe_live = _ratio(quote["price"], eps) if eps and eps > 0 else None
+
+    def table(prefix, fields, n):
+        dates = sorted({p["date"] for f in fields for p in ts.get(prefix + f, [])})[-n:]
+        idx = {f: {p["date"]: p["value"] for p in ts.get(prefix + f, [])} for f in fields}
+        return [{"period_end": d, **{f: idx[f].get(d) for f in fields}} for d in reversed(dates)]
+
+    annual = table("annual", _ANNUAL, 5)
+    latest = annual[0] if annual else {}
+    ccy = next((p["currency"] for s in ts.values() for p in s if p.get("currency")), None)
+    return {
+        "symbol": quote["symbol"], "name": quote["name"], "price": quote["price"],
+        "price_currency": quote["currency"], "report_currency": ccy,
+        "pe_live": pe_live, "eps_ttm": ttm["DilutedEPS"],
+        "valuation": valuation, "ttm": ttm,
+        "quarterly": table("quarterly", _QUARTERLY, 5),
+        "annual": annual,
+        "derived_latest_annual": {
+            "period_end": latest.get("period_end"),
+            "net_margin_pct": _ratio(latest.get("NetIncome"), latest.get("TotalRevenue")) and
+                              round(_ratio(latest.get("NetIncome"), latest.get("TotalRevenue")) * 100, 2),
+            "roe_pct": _ratio(latest.get("NetIncome"), latest.get("StockholdersEquity")) and
+                       round(_ratio(latest.get("NetIncome"), latest.get("StockholdersEquity")) * 100, 2),
+            "debt_to_equity": _ratio(latest.get("TotalDebt"), latest.get("StockholdersEquity")),
+        },
+    }
+
+
+def _big(v):
+    if v is None:
+        return "-"
+    for unit, div in (("T", 1e12), ("B", 1e9), ("M", 1e6)):
+        if abs(v) >= div:
+            return f"{v / div:,.2f}{unit}"
+    return f"{v:,.2f}"
+
+
+def _print_financials(f: dict) -> None:
+    print(f"{f['symbol']}  {f['name']}  price {_fmt(f['price'])} {f['price_currency']}"
+          f"  (reports in {f['report_currency']})")
+    eps = f["eps_ttm"] or {}
+    pe = _fmt(f["pe_live"]) if f["pe_live"] is not None else ("n/a (negative EPS)" if (eps.get("value") or 0) < 0 else "-")
+    print(f"\nP/E (live: price / 12-month EPS {_fmt(eps.get('value'))} as of {eps.get('date', '-')}): {pe}")
+    print("\nValuation (Yahoo)            value       as of")
+    labels = {"PeRatio": "Trailing P/E", "ForwardPeRatio": "Forward P/E", "PbRatio": "P/B",
+              "PsRatio": "P/S", "PegRatio": "PEG", "EnterprisesValueEBITDARatio": "EV/EBITDA",
+              "MarketCap": "Market cap"}
+    for k, lab in labels.items():
+        v = f["valuation"].get(k)
+        val = (_big(v["value"]) if k == "MarketCap" else _fmt(v["value"])) if v else "-"
+        print(f"  {lab:26s} {val:>10}  {v['date'] if v else ''}")
+
+    def tbl(title, rows, cols):
+        print(f"\n{title}")
+        print("  " + "PERIOD END".ljust(12) + "".join(c[1].rjust(12) for c in cols))
+        for r in rows:
+            print("  " + r["period_end"].ljust(12) + "".join(
+                (_fmt(r[c[0]]) if c[0] == "DilutedEPS" else _big(r[c[0]])).rjust(12) for c in cols))
+    tbl("Quarterly earnings", f["quarterly"],
+        [("TotalRevenue", "Revenue"), ("NetIncome", "Net income"), ("DilutedEPS", "EPS")])
+    tbl("Annual", f["annual"],
+        [("TotalRevenue", "Revenue"), ("GrossProfit", "Gross"), ("OperatingIncome", "Op. inc"),
+         ("NetIncome", "Net inc"), ("DilutedEPS", "EPS"), ("FreeCashFlow", "FCF"),
+         ("TotalDebt", "Debt"), ("StockholdersEquity", "Equity")])
+    d = f["derived_latest_annual"]
+    print(f"\nFY {d['period_end']}: net margin {_fmt(d['net_margin_pct'])}%  ROE {_fmt(d['roe_pct'])}%"
+          f"  debt/equity {_fmt(d['debt_to_equity'])}")
+
+
 def _fmt(v, nd=2):
     if v is None:
         return "-"
@@ -178,6 +316,9 @@ def main(argv=None) -> int:
     pq = sub.add_parser("quote", help="latest quote(s)")
     pq.add_argument("symbols", nargs="+")
     pq.add_argument("--json", action="store_true")
+    pf = sub.add_parser("financials", help="P/E and valuation ratios, earnings, balance sheet")
+    pf.add_argument("symbol")
+    pf.add_argument("--json", action="store_true")
     ph = sub.add_parser("history", help="OHLCV history")
     ph.add_argument("symbol")
     ph.add_argument("--range", default="1mo", choices=VALID_RANGES)
@@ -198,6 +339,18 @@ def main(argv=None) -> int:
         else:
             _print_quotes(out)
         return 1 if failed else 0
+
+    if a.cmd == "financials":
+        try:
+            f = get_financials(a.symbol)
+        except MarketDataError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 1
+        if a.json:
+            print(json.dumps(f, indent=2, ensure_ascii=False))
+        else:
+            _print_financials(f)
+        return 0
 
     try:
         rows = get_history(a.symbol, a.range, a.interval)

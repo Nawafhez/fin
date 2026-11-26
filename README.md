@@ -10,12 +10,15 @@ python3 marketdata.py quote AAPL MSFT 2222 1120 TASI ^GSPC     # table
 python3 marketdata.py quote 2222 --json                         # JSON
 python3 marketdata.py history 1120 --range 6mo                  # daily OHLCV
 python3 marketdata.py history AAPL --range 5d --interval 15m --format csv > aapl.csv
+python3 marketdata.py financials 2222                           # P/E, ratios, earnings
+python3 marketdata.py financials AAPL --json
 ```
 
 ```python
 from marketdata import get_quote, get_history
 get_quote("2222")                     # Saudi Aramco
 get_history("TASI", "1y", "1wk")      # Tadawul All Share Index, weekly
+get_financials("1120")                # Al Rajhi: P/E, earnings, balance sheet
 ```
 
 ## Symbols
@@ -28,6 +31,17 @@ get_history("TASI", "1y", "1wk")      # Tadawul All Share Index, weekly
 | Saudi index | alias | `TASI` (= `^TASI.SR`) |
 
 Ranges: `1d 5d 1mo 3mo 6mo 1y 2y 5y 10y ytd max`. Intervals: `1m … 60m, 1h, 1d, 1wk, 1mo` (Yahoo limits intraday history length).
+
+## Financials
+
+`financials` shows:
+- **Valuation:** live P/E (current price ÷ latest 12-month diluted EPS), plus Yahoo's trailing and forward P/E, P/B, P/S, PEG, EV/EBITDA and market cap.
+- **Earnings:** the last 5 quarters (revenue, net income, EPS) and the last 4 fiscal years (revenue, gross profit, operating income, net income, EPS, free cash flow, debt, equity).
+- **Derived:** net margin, ROE and debt/equity.
+
+Every figure shows its as-of date, because Yahoo updates fields at different times. Some can be stale:
+for example, Al Rajhi's forward P/E is from 2024, and some quarters are missing EPS. Banks have no gross or operating income.
+Not available without Yahoo's login cookie: next earnings date, analyst estimates, earnings surprises.
 
 ## Caveats
 
